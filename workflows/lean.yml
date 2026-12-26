@@ -1,0 +1,66 @@
+name: Reusable Lean 4 verification
+
+on:
+  workflow_call:
+    inputs:
+      lake_package_directory:
+        description: "Directory containing lakefile.lean / lakefile.toml"
+        required: false
+        type: string
+        default: "lean"
+      lake_target:
+        description: "Lake build target passed to lean-action build-args"
+        required: true
+        type: string
+      manifest_config:
+        description: "Optional explicit path to lean targets manifest"
+        required: false
+        type: string
+        default: ""
+      goose_dev_spec:
+        description: "uvx --from package spec for goose-dev"
+        required: false
+        type: string
+        default: "git+https://github.com/Lemon4ksan/goose-dev.git@main"
+      runs_on:
+        description: "Runner label (default: ubuntu-latest)"
+        required: false
+        type: string
+        default: "ubuntu-latest"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-lean:
+    name: Verify Lean 4 proofs
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check generated Lean models match Goose sources
+        env:
+          GOOSE_DEV_SPEC: ${{ inputs.goose_dev_spec }}
+          MANIFEST_CFG: ${{ inputs.manifest_config }}
+        run: |
+          args=(verify-lean --check)
+          if [ -n "$MANIFEST_CFG" ]; then
+            args+=(--config "$MANIFEST_CFG")
+          fi
+          uvx --from "$GOOSE_DEV_SPEC" goose-dev "${args[@]}"
+
+      - name: Build Lean 4 proofs
+        uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: ${{ inputs.lake_package_directory }}
+          build-args: ${{ inputs.lake_target }}
+          test: false
+          lint: false

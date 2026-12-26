@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint, licensing, and unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run ruff lint and format check
+        run: |
+          uvx ruff check src tests
+          uvx ruff format --check src tests
+
+      - name: Verify SPDX license headers and LICENSE/NOTICE
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m goose_dev licensing --check --check-license-files
+
+      - name: Run unittest suite
+        env:
+          PYTHONPATH: src
+        run: |
+          python -m unittest discover -s tests -v

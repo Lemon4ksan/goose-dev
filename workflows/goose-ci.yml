@@ -1,0 +1,226 @@
+name: Reusable Goose CI
+
+on:
+  workflow_call:
+    inputs:
+      goose_version:
+        description: "Goose compiler release tag (e.g. v2026.5 or v2026.6)"
+        required: false
+        type: string
+        default: "v2026.5"
+      goose_lit_version:
+        description: "goose-lit release tag"
+        required: false
+        type: string
+        default: "v0.1.0"
+      goose_dev_spec:
+        description: "uvx --from package spec for goose-dev"
+        required: false
+        type: string
+        default: "git+https://github.com/Lemon4ksan/goose-dev.git@main"
+      runs_on:
+        description: "Runner label for Goose build and test job"
+        required: false
+        type: string
+        default: "ubuntu-latest"
+      format_paths:
+        description: "Space-separated paths passed to `goose format --check`"
+        required: false
+        type: string
+        default: "."
+      python_dirs:
+        description: "Space-separated Python directories for ruff (empty to skip)"
+        required: false
+        type: string
+        default: ""
+      licensing_holder:
+        description: "Optional explicit copyright holder override for `goose-dev licensing --check`"
+        required: false
+        type: string
+        default: ""
+      check_license_files:
+        description: "Verify root LICENSE and NOTICE exist"
+        required: false
+        type: boolean
+        default: true
+      run_lint_invariants:
+        description: "Run `goose-dev lint-invariants --strict-examples`"
+        required: false
+        type: boolean
+        default: false
+      run_logbook:
+        description: "Run `goose-dev logbook --check`"
+        required: false
+        type: boolean
+        default: false
+      check_zero_bce:
+        description: "Run `goose-dev check-zero-bce`"
+        required: false
+        type: boolean
+        default: true
+      bce_entry:
+        description: "Optional explicit entrypoint for `goose-dev check-zero-bce --entry`"
+        required: false
+        type: string
+        default: ""
+      bce_shipping_prefix:
+        description: "Optional directory prefix for `goose-dev check-zero-bce --shipping-prefix`"
+        required: false
+        type: string
+        default: ""
+      test_path:
+        description: "Directory passed to `goose-lit` for tests"
+        required: false
+        type: string
+        default: "tests"
+      cov_target:
+        description: "Optional target dir for `goose-lit cov` and `goose-lit crap` (empty to skip)"
+        required: false
+        type: string
+        default: ""
+      crap_threshold:
+        description: "G-CRAP threshold passed to `goose-lit crap`"
+        required: false
+        type: string
+        default: "25.0"
+      extra_apt_packages:
+        description: "Additional apt packages to install before building"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  governance:
+    name: Governance, licensing, and lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check SPDX license headers
+        env:
+          GOOSE_DEV_SPEC: ${{ inputs.goose_dev_spec }}
+          LIC_HOLDER: ${{ inputs.licensing_holder }}
+          CHECK_LIC_FILES: ${{ inputs.check_license_files }}
+        run: |
+          args=(licensing --check)
+          if [ "$CHECK_LIC_FILES" = "true" ]; then
+            args+=(--check-license-files)
+          fi
+          if [ -n "$LIC_HOLDER" ]; then
+            args+=(--holder "$LIC_HOLDER")
+          fi
+          uvx --from "$GOOSE_DEV_SPEC" goose-dev "${args[@]}"
+
+      - name: Check logbook annotations
+        if: ${{ inputs.run_logbook }}
+        env:
+          GOOSE_DEV_SPEC: ${{ inputs.goose_dev_spec }}
+        run: |
+          uvx --from "$GOOSE_DEV_SPEC" goose-dev logbook --check
+
+      - name: Run static invariant linter
+        if: ${{ inputs.run_lint_invariants }}
+        env:
+          GOOSE_DEV_SPEC: ${{ inputs.goose_dev_spec }}
+        run: |
+          uvx --from "$GOOSE_DEV_SPEC" goose-dev lint-invariants --strict-examples
+
+      - name: Run ruff on Python directories
+        if: ${{ inputs.python_dirs != '' }}
+        env:
+          PYTHON_DIRS: ${{ inputs.python_dirs }}
+        run: |
+          # shellcheck disable=SC2086
+          uvx ruff check $PYTHON_DIRS
+
+  goose-check-and-test:
+    name: Goose format, BCE, check, and LIT tests
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 25
+    env:
+      GOOSE_CC: gcc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        env:
+          EXTRA_APT: ${{ inputs.extra_apt_packages }}
+        run: |
+          sudo apt-get update
+          # shellcheck disable=SC2086
+          sudo apt-get install -y build-essential $EXTRA_APT
+
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Goose and goose-lit
+        env:
+          GOOSE_VER: ${{ inputs.goose_version }}
+          LIT_VER: ${{ inputs.goose_lit_version }}
+        run: |
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/goose"
+          curl -fsSL "https://github.com/aardappel/goose/releases/download/${GOOSE_VER}/goose-${GOOSE_VER}-linux-x64.tar.gz" \
+            | tar -xz -C "$HOME/.local/goose"
+          curl -fsSL "https://github.com/Lemon4ksan/goose-lit/releases/download/${LIT_VER}/goose-lit-${LIT_VER}-linux-x64.tar.gz" \
+            | tar -xz -C "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/goose-lit"
+          echo "$HOME/.local/goose/goose-${GOOSE_VER}-linux-x64" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check Goose formatting
+        env:
+          FORMAT_PATHS: ${{ inputs.format_paths }}
+        run: |
+          # shellcheck disable=SC2086
+          goose format --check $FORMAT_PATHS
+
+      - name: Verify zero kept bounds checks
+        if: ${{ inputs.check_zero_bce }}
+        env:
+          GOOSE_DEV_SPEC: ${{ inputs.goose_dev_spec }}
+          BCE_ENTRY: ${{ inputs.bce_entry }}
+          BCE_PREFIX: ${{ inputs.bce_shipping_prefix }}
+        run: |
+          args=(check-zero-bce --online)
+          if [ -n "$BCE_ENTRY" ]; then
+            args+=(--entry "$BCE_ENTRY")
+          else
+            args+=(--all)
+          fi
+          if [ -n "$BCE_PREFIX" ]; then
+            args+=(--shipping-prefix "$BCE_PREFIX")
+          fi
+          uvx --from "$GOOSE_DEV_SPEC" goose-dev "${args[@]}"
+
+      - name: Typecheck repository with goose-lit
+        run: |
+          goose-lit check .
+
+      - name: Run LIT test suite
+        env:
+          TEST_PATH: ${{ inputs.test_path }}
+        run: |
+          goose-lit "$TEST_PATH"
+
+      - name: Run coverage and G-CRAP summary
+        if: ${{ inputs.cov_target != '' }}
+        env:
+          COV_TARGET: ${{ inputs.cov_target }}
+          TEST_PATH: ${{ inputs.test_path }}
+          CRAP_THRESHOLD: ${{ inputs.crap_threshold }}
+        run: |
+          goose-lit cov "$COV_TARGET" --tests "$TEST_PATH" --cc gcc --lcov .lit/cache/lcov.info
+          goose-lit crap "$COV_TARGET" --threshold "$CRAP_THRESHOLD"
