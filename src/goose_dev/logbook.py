@@ -6,16 +6,19 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from goose_dev.common import find_repo_root
+from goose_dev.common import find_repo_root, load_tool_config
 
 SOURCE_EXTS = frozenset({".goose", ".c", ".h"})
 
@@ -63,6 +66,38 @@ BUZZWORD_RE = re.compile(
     re.IGNORECASE,
 )
 FILE_REF_RE = re.compile(r"^file:([^#]+?)(?:#L(\d+))?$")
+
+ENC_IGNORED_DIRS = frozenset(
+    {"vendor", "worktrees", "scratch", "tools", "tests", "build", "bin", ".git", ".gemini"}
+)
+ENC_TAG_RE = re.compile(r"^//\s*(Defense|Invariant|Quirk)\(([^)]+)\):\s*(.+)$")
+ENC_SECTION_RE = re.compile(r"^//\s*={3,}")
+ENC_CONT_RE = re.compile(r"^//\s?(.*)$")
+ENC_DECL_RE = re.compile(
+    r"^(?:(?:inline|checkfree|root)\s+)*(?:fn|struct|enum|const)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+ENC_TAG_DOCS: tuple[tuple[str, str, str], ...] = (
+    ("Defense", "defenses.md", "defenses"),
+    ("Invariant", "invariants.md", "invariants"),
+    ("Quirk", "quirks.md", "quirks"),
+)
+
+
+@dataclass(frozen=True)
+class EncTagEntry:
+    kind: str
+    group: str
+    text: str
+    rel_path: str
+    line: int
+    symbol: str
+
+
+@dataclass(frozen=True)
+class EncDiagramEntry:
+    rel_path: str
+    line: int
+    body: str
 
 
 @dataclass(frozen=True)
@@ -595,20 +630,253 @@ def render_markdown(
     return "\n".join(out) + "\n"
 
 
+def _enc_wrap(text: str, indent: str = "") -> list[str]:
+    return textwrap.wrap(
+        text,
+        width=PROSE_WIDTH,
+        initial_indent=indent,
+        subsequent_indent=indent,
+        break_long_words=False,
+        break_on_hyphens=False,
+    )
+
+
+def _find_anchor(lines: list[str], start: int) -> str:
+    for idx in range(start, min(len(lines), start + 20)):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        match = ENC_DECL_RE.match(stripped)
+        return match.group(1) if match else ""
+    return ""
+
+
+def collect_package_sources(
+    repo_root: Path,
+    packages: Sequence[str] | None,
+    excluded_names: set[str],
+    excluded_prefixes: tuple[str, ...],
+) -> list[tuple[Path, Path]]:
+    if not packages:
+        return [
+            (abs_path, repo_root)
+            for rel_path, abs_path in collect_source_files(
+                repo_root, excluded_names, excluded_prefixes
+            )
+            if rel_path.endswith(".goose")
+        ]
+
+    found: list[tuple[Path, Path]] = []
+    seen: set[Path] = set()
+    for raw in packages:
+        target = (Path(raw) if Path(raw).is_absolute() else repo_root / raw).resolve()
+        if not target.exists():
+            raise FileNotFoundError(f"Package or file not found: {raw}")
+        is_file = target.is_file()
+        base = (
+            repo_root
+            if target.is_relative_to(repo_root)
+            else (target.parent if is_file else target)
+        )
+        candidates = [target] if is_file else sorted(target.rglob("*.goose"))
+        for path in candidates:
+            resolved = path.resolve()
+            if resolved.suffix != ".goose" or resolved in seen:
+                continue
+            rel = resolved.relative_to(base)
+            if ENC_IGNORED_DIRS & set(rel.parts[:-1]):
+                continue
+            seen.add(resolved)
+            found.append((resolved, base))
+    return found
+
+
+def parse_encyclopedia_file(
+    path: Path, base: Path
+) -> tuple[list[EncTagEntry], list[EncDiagramEntry]]:
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    rel = path.relative_to(base).as_posix()
+    tags: list[EncTagEntry] = []
+    diagrams: list[EncDiagramEntry] = []
+
+    idx = 0
+    while idx < min(len(lines), DIAGRAM_SCAN_LIMIT):
+        if not ENC_SECTION_RE.match(lines[idx]):
+            idx += 1
+            continue
+        end = idx + 1
+        while (
+            end < len(lines)
+            and lines[end].startswith("//")
+            and not ENC_SECTION_RE.match(lines[end])
+        ):
+            end += 1
+        if end < len(lines) and ENC_SECTION_RE.match(lines[end]) and end > idx + 1:
+            raw_block = lines[idx : end + 1]
+            non_empty = [ln for ln in raw_block if ln.strip() != "//"]
+            cut = 3 if all(ln.startswith("// ") for ln in non_empty) else 2
+            body = "\n".join("" if ln.strip() == "//" else ln[cut:].rstrip() for ln in raw_block)
+            diagrams.append(EncDiagramEntry(rel_path=rel, line=idx + 1, body=body))
+            idx = end + 1
+        else:
+            idx = end if end > idx + 1 else idx + 1
+
+    idx = 0
+    while idx < len(lines):
+        match = ENC_TAG_RE.match(lines[idx].lstrip())
+        if not match:
+            idx += 1
+            continue
+        parts = [match.group(3).strip()]
+        end = idx + 1
+        while end < len(lines):
+            stripped = lines[end].lstrip()
+            if ENC_TAG_RE.match(stripped) or ENC_SECTION_RE.match(stripped):
+                break
+            cont = ENC_CONT_RE.match(stripped)
+            if not cont or not cont.group(1).strip():
+                break
+            parts.append(cont.group(1).strip())
+            end += 1
+        text = " ".join(" ".join(parts).split())
+        anchor = _find_anchor(lines, end)
+        tags.append(EncTagEntry(match.group(1), match.group(2).strip(), text, rel, idx + 1, anchor))
+        idx = end
+    return tags, diagrams
+
+
+def build_encyclopedia_outputs(
+    sources: Sequence[tuple[Path, Path]],
+    out_dir: Path,
+    repo_root: Path,
+    *,
+    title_prefix: str = "Logbook",
+    generator_label: str = "goose-dev logbook",
+) -> dict[str, str]:
+    tags_by_kind: dict[str, list[EncTagEntry]] = defaultdict(list)
+    diagrams: list[EncDiagramEntry] = []
+    for path, base in sources:
+        file_tags, file_diagrams = parse_encyclopedia_file(path, base)
+        for tag in file_tags:
+            tags_by_kind[tag.kind].append(tag)
+        diagrams.extend(file_diagrams)
+
+    outputs: dict[str, str] = {}
+    for kind, filename, suffix in ENC_TAG_DOCS:
+        intro = f"Generated from `// {kind}(...):` tags by `{generator_label}`."
+        out = [f"# {title_prefix}: {suffix}", "", *_enc_wrap(f"{intro} Do not edit manually."), ""]
+        entries = sorted(tags_by_kind[kind], key=lambda e: (e.group, e.rel_path, e.line))
+        if not entries:
+            out.extend(["No tagged entries yet.", ""])
+        else:
+            grouped: dict[str, list[EncTagEntry]] = defaultdict(list)
+            for entry in entries:
+                grouped[entry.group].append(entry)
+            for group in sorted(grouped):
+                out.extend([f"## {group}", ""])
+                for entry in grouped[group]:
+                    href = relative_link(repo_root, out_dir, entry.rel_path, entry.line)
+                    link = f"[{entry.rel_path}:{entry.line}]({href})"
+                    sym = f" (`{entry.symbol}`)" if entry.symbol else ""
+                    out.extend([f"- {link}{sym}:", *_enc_wrap(entry.text, indent="  ")])
+                out.append("")
+        outputs[filename] = "\n".join(out)
+
+    intro = f"Generated from module-top `// ===` diagrams by `{generator_label}`."
+    out = [f"# {title_prefix}: module maps", "", *_enc_wrap(f"{intro} Do not edit manually."), ""]
+    if not diagrams:
+        out.extend(["No module diagrams yet.", ""])
+    else:
+        by_file: dict[str, list[EncDiagramEntry]] = defaultdict(list)
+        for item in sorted(diagrams, key=lambda d: (d.rel_path, d.line)):
+            by_file[item.rel_path].append(item)
+        for rel_path in sorted(by_file):
+            out.extend([f"## {rel_path}", ""])
+            for item in by_file[rel_path]:
+                ticks = [3, *(len(m) + 1 for m in re.findall(r"`+", item.body))]
+                fence = "`" * max(ticks)
+                href = relative_link(repo_root, out_dir, item.rel_path, item.line)
+                link = f"[{item.rel_path}:{item.line}]({href})"
+                out.extend([f"Source: {link}", "", f"{fence}text", item.body, fence, ""])
+    outputs["module_maps.md"] = "\n".join(out)
+    return outputs
+
+
+def check_encyclopedia_outputs(out_dir: Path, expected: dict[str, str]) -> int:
+    failed = False
+    for name in sorted(expected):
+        target = out_dir / name
+        if not target.is_file():
+            sys.stderr.write(f"[MISSING] {target}\n")
+            failed = True
+            continue
+        actual = target.read_text(encoding="utf-8")
+        if actual != expected[name]:
+            diff = difflib.unified_diff(
+                actual.splitlines(keepends=True),
+                expected[name].splitlines(keepends=True),
+                fromfile=f"a/{name}",
+                tofile=f"b/{name}",
+            )
+            sys.stderr.write(f"[STALE] {target}\n{''.join(diff)}")
+            failed = True
+    if out_dir.is_dir():
+        for existing in sorted(out_dir.rglob("*.md")):
+            rel = existing.relative_to(out_dir)
+            if len(rel.parts) > 1 or rel.name not in expected:
+                sys.stderr.write(f"[ORPHAN] {existing}\n")
+                failed = True
+    return 1 if failed else 0
+
+
+def find_goosemarklint(repo_root: Path) -> Path | None:
+    found = shutil.which("goosemarklint")
+    if found:
+        return Path(found)
+    exe = "goosemarklint.exe" if sys.platform == "win32" else "goosemarklint"
+    candidates = (
+        repo_root / "bin" / exe,
+        repo_root / "goosemarklint" / exe,
+        repo_root / "goosemarklint" / "bin" / exe,
+        repo_root.parent / "goosemarklint" / exe,
+        repo_root.parent / "goosemarklint" / "bin" / exe,
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="goose-dev logbook",
-        description="Generate and validate docs/internals.md from source logbook annotations.",
+        description=(
+            "Generate and validate docs/internals.md or multi-file docs/logbook/*.md "
+            "from source logbook annotations."
+        ),
     )
     parser.add_argument(
         "--root",
+        "--repo",
+        dest="root",
         default=None,
         help="Repository root directory (default: nearest git root or current directory).",
     )
     parser.add_argument(
         "--out",
-        default="docs/internals.md",
-        help="Output Markdown path relative to --root or absolute (default: docs/internals.md).",
+        default="",
+        help="Single-file output Markdown path relative to --root or absolute (default: docs/internals.md).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default="",
+        help="Multi-file logbook output directory (writes defenses.md, invariants.md, quirks.md, module_maps.md).",
+    )
+    parser.add_argument(
+        "--packages",
+        nargs="+",
+        default=None,
+        help="Package directories or .goose files to scan (used with --out-dir).",
     )
     parser.add_argument(
         "--exclude",
@@ -621,6 +889,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Validate annotations and verify output matches generated bytes without writing.",
     )
+    parser.add_argument(
+        "--lint",
+        action="store_true",
+        help="Run goosemarklint on generated Markdown files if installed.",
+    )
     args = parser.parse_args(argv)
 
     repo_root = detect_repo_root(args.root)
@@ -631,12 +904,73 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
-    out_path = Path(args.out)
+    tool_cfg = load_tool_config(repo_root)
+    raw_lb = tool_cfg.get("logbook")
+    lb_cfg = raw_lb if isinstance(raw_lb, dict) else {}
+
+    out_dir_raw = args.out_dir
+    if not out_dir_raw and not args.out:
+        cfg_out_dir = lb_cfg.get("out_dir")
+        if isinstance(cfg_out_dir, str) and cfg_out_dir.strip():
+            out_dir_raw = cfg_out_dir.strip()
+
+    excluded_names, excluded_prefixes = normalize_excludes(args.exclude)
+
+    if out_dir_raw:
+        out_dir = Path(out_dir_raw)
+        if not out_dir.is_absolute():
+            out_dir = repo_root / out_dir
+        out_dir = out_dir.resolve()
+        packages = args.packages
+        if packages is None:
+            cfg_pkgs = lb_cfg.get("packages")
+            if isinstance(cfg_pkgs, list) and cfg_pkgs:
+                packages = [str(p) for p in cfg_pkgs if str(p).strip()]
+        title_prefix = str(lb_cfg.get("title_prefix", "Logbook")).strip() or "Logbook"
+        gen_label = (
+            str(lb_cfg.get("generator_label", "goose-dev logbook")).strip() or "goose-dev logbook"
+        )
+        try:
+            sources = collect_package_sources(
+                repo_root, packages, excluded_names, excluded_prefixes
+            )
+        except FileNotFoundError as exc:
+            sys.stderr.write(f"[ERROR] {exc}\n")
+            return 1
+        expected = build_encyclopedia_outputs(
+            sources,
+            out_dir,
+            repo_root,
+            title_prefix=title_prefix,
+            generator_label=gen_label,
+        )
+        if args.check:
+            rc = check_encyclopedia_outputs(out_dir, expected)
+            if rc == 0:
+                print(f"[OK] Logbook docs up to date in {out_dir}.")
+            return rc
+        out_dir.mkdir(parents=True, exist_ok=True)
+        written: list[str] = []
+        for name in sorted(expected):
+            target = out_dir / name
+            target.write_text(expected[name], encoding="utf-8", newline="\n")
+            written.append(str(target))
+        if args.lint:
+            marklint = find_goosemarklint(repo_root)
+            if marklint is None:
+                print("[INFO] goosemarklint not found; skipping --lint.")
+            else:
+                res = subprocess.run([str(marklint), "check", *written], cwd=repo_root, check=False)
+                if res.returncode != 0:
+                    return res.returncode
+        print(f"[OK] Generated {len(written)} logbook file(s) in {out_dir}.")
+        return 0
+
+    out_path = Path(args.out or "docs/internals.md")
     if not out_path.is_absolute():
         out_path = repo_root / out_path
     out_path = out_path.resolve()
 
-    excluded_names, excluded_prefixes = normalize_excludes(args.exclude)
     files = collect_source_files(repo_root, excluded_names, excluded_prefixes)
 
     diagrams: list[Diagram] = []
@@ -684,6 +1018,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with open(out_path, "wb") as fp:
         fp.write(expected_bytes)
+    if args.lint:
+        marklint = find_goosemarklint(repo_root)
+        if marklint is None:
+            print("[INFO] goosemarklint not found; skipping --lint.")
+        else:
+            res = subprocess.run(
+                [str(marklint), "check", str(out_path)], cwd=repo_root, check=False
+            )
+            if res.returncode != 0:
+                return res.returncode
     return 0
 
 

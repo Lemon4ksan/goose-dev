@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from goose_dev.common import find_repo_root
+from goose_dev.common import find_repo_root, load_tool_config
 
 AI_BUZZWORDS = re.compile(
     r"\b(crucial|robust|seamlessly|comprehensive|delve|meticulously|"
@@ -103,6 +103,10 @@ class LintContext:
     staged: bool
     strict_examples: bool
     check_dead_code: bool
+    check_mechanical_names: bool = True
+    check_auth_buf_min_cap: bool = False
+    auth_buf_min_cap: int = 1024
+    check_header_bloom_sync: bool = False
     staged_lines_by_file: dict[str, set[int]] = field(default_factory=dict)
     repo_token_counts: dict[str, int] = field(default_factory=dict)
     violations: int = 0
@@ -685,7 +689,7 @@ def lint_file(ctx: LintContext, file_path: Path) -> None:
                         "red",
                     )
 
-                if re.match(
+                if ctx.check_mechanical_names and re.match(
                     r"^(add|sub|mul|div|inc|dec)_(one|two|three|four|five|ten|\d+|by_\w+)$", sig_fn
                 ):
                     ctx.record(
@@ -783,6 +787,38 @@ def lint_file(ctx: LintContext, file_path: Path) -> None:
                     f"[LINT] {rel_path}:{line_num} -> Naive substring search on structured JSON/wire payload.",
                     "red",
                 )
+
+            if ctx.check_auth_buf_min_cap:
+                m_toy_buf = re.search(
+                    r"\b(auth_header|bearer_buf|token_buf|jwt_buf|dpop_buf|proof_buf|access_token|id_token)\s*:\s*u8\[\.\.(\d+)\]",
+                    code_only,
+                )
+                if m_toy_buf:
+                    buf_name = m_toy_buf.group(1)
+                    buf_cap = int(m_toy_buf.group(2))
+                    if buf_cap < ctx.auth_buf_min_cap:
+                        ctx.record(
+                            f"[LINT] {rel_path}:{line_num} -> Miniature auth buffer "
+                            f"'{buf_name}: u8[..{buf_cap}]' (< {ctx.auth_buf_min_cap} bytes).",
+                            "red",
+                        )
+
+            if ctx.check_header_bloom_sync and re.search(
+                r"\b(out_req|req)\.headers\.push\(", code_only
+            ):
+                has_bloom = False
+                for offset in range(1, 4):
+                    if i + offset < len(lines):
+                        next_l = re.sub(r"//.*$", "", lines[i + offset])
+                        if "bloom_filter" in next_l or "add_header(" in next_l:
+                            has_bloom = True
+                            break
+                if not has_bloom:
+                    ctx.record(
+                        f"[LINT] {rel_path}:{line_num} -> Request bloom filter desynchronization: "
+                        f"'headers.push(...)' without corresponding 'add_header(...bloom_filter, ...)'.",
+                        "red",
+                    )
 
         m_fn_entry = re.match(r"^\s*(?:pub\s+)?(?:inline\s+)?fn\s+([A-Za-z0-9_]+)", line)
         if m_fn_entry:
@@ -911,6 +947,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Enforce zero dead (unreferenced) functions across scanned files",
     )
+    parser.add_argument(
+        "--wing-rules",
+        action="store_true",
+        help="Enable optional protocol/auth lint checks (auth buffer floor + HeaderMap bloom sync)",
+    )
+    parser.add_argument(
+        "--check-auth-buf-min-cap",
+        action="store_true",
+        help="Reject auth/token/JWT fixed buffers smaller than auth_buf_min_cap (default 1024)",
+    )
+    parser.add_argument(
+        "--check-header-bloom-sync",
+        action="store_true",
+        help="Reject raw req.headers.push(...) without bloom filter synchronization",
+    )
     args = parser.parse_args(argv)
 
     root = find_repo_root(args.repo)
@@ -937,11 +988,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     diff_mode = args.staged or bool(args.diff_base)
     token_counts = build_repo_token_index(root) if (diff_mode or args.check_dead_code) else {}
 
+    tool_cfg = load_tool_config(root)
+    raw_lint_cfg = tool_cfg.get("lint")
+    lint_cfg = raw_lint_cfg if isinstance(raw_lint_cfg, dict) else {}
+    wing_rules = bool(args.wing_rules or lint_cfg.get("wing_rules", False))
+    check_mechanical = bool(lint_cfg.get("check_mechanical_names", True))
+    check_auth_buf = bool(
+        wing_rules or args.check_auth_buf_min_cap or lint_cfg.get("check_auth_buf_min_cap", False)
+    )
+    raw_min_cap = lint_cfg.get("auth_buf_min_cap", 1024)
+    auth_buf_min_cap = (
+        int(raw_min_cap) if isinstance(raw_min_cap, int) and raw_min_cap > 0 else 1024
+    )
+    check_bloom_sync = bool(
+        wing_rules or args.check_header_bloom_sync or lint_cfg.get("check_header_bloom_sync", False)
+    )
+
     ctx = LintContext(
         root=root,
         staged=diff_mode,
         strict_examples=args.strict_examples,
         check_dead_code=args.check_dead_code,
+        check_mechanical_names=check_mechanical,
+        check_auth_buf_min_cap=check_auth_buf,
+        auth_buf_min_cap=auth_buf_min_cap,
+        check_header_bloom_sync=check_bloom_sync,
         staged_lines_by_file=staged_lines,
         repo_token_counts=token_counts,
     )

@@ -12,7 +12,20 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from goose_dev.common import configure_goose_cc, find_or_build_goose_lit, find_repo_root
+from goose_dev.common import (
+    configure_goose_cc,
+    find_or_build_goose_lit,
+    find_repo_root,
+    using_clutch,
+)
+
+__all__ = [
+    "build_parser",
+    "configure_goose_cc",
+    "find_or_build_goose_lit",
+    "main",
+    "using_clutch",
+]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -51,6 +64,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=".",
         help="Target path passed to `goose-lit crap` (default: .)",
     )
+    parser.add_argument(
+        "--cc",
+        type=str,
+        default="",
+        help="Explicit C compiler override (sets GOOSE_CC before running goose-lit)",
+    )
+    parser.add_argument(
+        "--no-clutch",
+        action="store_true",
+        help="Disable automatic clutch C-backend selection (sets GOOSE_NO_CLUTCH=1)",
+    )
     return parser
 
 
@@ -84,6 +108,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         cov_args.append("--require-cov")
 
     env = dict(os.environ)
+    if args.no_clutch:
+        env["GOOSE_NO_CLUTCH"] = "1"
+    if args.cc:
+        env["GOOSE_CC"] = args.cc
     configure_goose_cc(root, env)
 
     if args.save:

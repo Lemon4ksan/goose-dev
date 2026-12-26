@@ -25,6 +25,7 @@ from goose_dev import (  # noqa: E402
     cli,
     common,
     evolve,
+    ratchet,
     verify_lean,
 )
 
@@ -147,6 +148,70 @@ class TestLogbook(unittest.TestCase):
             self.assertEqual(rc_drift, 1)
             self.assertIn("drift", err_drift)
 
+    def test_logbook_out_dir_packages_and_lint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "http" / "sample.goose"
+            src.parent.mkdir(parents=True)
+            src.write_text(
+                "// SPDX-License-Identifier: Apache-2.0\n"
+                "// ===\n"
+                "// A -> B\n"
+                "// ===\n"
+                "// Defense(bounds): Rejects negative offsets.\n"
+                "fn check_bounds(x: i64) -> bool { return x >= 0; }\n",
+                encoding="utf-8",
+            )
+            out_dir = root / "docs" / "logbook"
+            rc_gen, out_gen, err_gen = run_cli_capture(
+                [
+                    "logbook",
+                    "--root",
+                    str(root),
+                    "--out-dir",
+                    "docs/logbook",
+                    "--packages",
+                    "http",
+                    "--lint",
+                ]
+            )
+            self.assertEqual(rc_gen, 0, out_gen + err_gen)
+            for fname in ("defenses.md", "invariants.md", "quirks.md", "module_maps.md"):
+                self.assertTrue((out_dir / fname).is_file())
+            self.assertIn("check_bounds", (out_dir / "defenses.md").read_text(encoding="utf-8"))
+            self.assertIn("A -> B", (out_dir / "module_maps.md").read_text(encoding="utf-8"))
+
+            rc_ok, _, err_ok = run_cli_capture(
+                [
+                    "logbook",
+                    "--root",
+                    str(root),
+                    "--out-dir",
+                    "docs/logbook",
+                    "--packages",
+                    "http",
+                    "--check",
+                ]
+            )
+            self.assertEqual(rc_ok, 0, err_ok)
+
+            # Orphan markdown file fails --check.
+            (out_dir / "orphan.md").write_text("# extra\n", encoding="utf-8")
+            rc_orph, _, err_orph = run_cli_capture(
+                [
+                    "logbook",
+                    "--root",
+                    str(root),
+                    "--out-dir",
+                    "docs/logbook",
+                    "--packages",
+                    "http",
+                    "--check",
+                ]
+            )
+            self.assertEqual(rc_orph, 1)
+            self.assertIn("[ORPHAN]", err_orph)
+
 
 class TestLintInvariants(unittest.TestCase):
     def test_lint_invariants_pass_and_reject(self) -> None:
@@ -183,6 +248,41 @@ class TestLintInvariants(unittest.TestCase):
             )
             self.assertEqual(rc_bad, 1)
             self.assertIn("LINT REJECTED", out_bad)
+
+    def test_lint_invariants_optional_wing_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "auth_check.goose"
+            src.write_text(
+                "// SPDX-License-Identifier: Apache-2.0\n"
+                "// Copyright (c) 2026 Lemon4ksan\n\n"
+                "fn add_one(x: i64) -> i64 { return x + 1; }\n"
+                "fn check_tok(req: Req&) {\n"
+                "    var jwt_buf: u8[..256] = [];\n"
+                "    req.headers.push(jwt_buf);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Without [tool.goose-dev.lint] wing_rules, Rule 1e still triggers, Rules 17/19 do not.
+            rc_def, out_def, _ = run_cli_capture(
+                ["lint-invariants", "--repo", str(root), "--target-file", str(src)]
+            )
+            self.assertEqual(rc_def, 1)
+            self.assertIn("Mechanical function name", out_def)
+            self.assertNotIn("Miniature auth buffer", out_def)
+            self.assertNotIn("bloom filter desynchronization", out_def)
+
+            # Enabling [tool.goose-dev.lint] wing_rules activates Rules 17 and 19.
+            (root / "pyproject.toml").write_text(
+                "[tool.goose-dev.lint]\nwing_rules = true\n",
+                encoding="utf-8",
+            )
+            rc_wing, out_wing, _ = run_cli_capture(
+                ["lint-invariants", "--repo", str(root), "--target-file", str(src)]
+            )
+            self.assertEqual(rc_wing, 1)
+            self.assertIn("Miniature auth buffer", out_wing)
+            self.assertIn("bloom filter desynchronization", out_wing)
 
 
 class TestVerifyLean(unittest.TestCase):
@@ -319,6 +419,14 @@ class TestRatchetAndEvolve(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("Baseline file not found", err)
 
+    def test_ratchet_cc_flag_and_reexports(self) -> None:
+        args = ratchet.build_parser().parse_args(["--cc", "clang", "--no-clutch"])
+        self.assertEqual(args.cc, "clang")
+        self.assertTrue(args.no_clutch)
+        self.assertIs(ratchet.using_clutch, common.using_clutch)
+        self.assertIs(ratchet.configure_goose_cc, common.configure_goose_cc)
+        self.assertIs(ratchet.find_or_build_goose_lit, common.find_or_build_goose_lit)
+
     def test_evolve_auto_detect_and_bench_parser(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -364,6 +472,13 @@ class TestReusableWorkflows(unittest.TestCase):
                 self.assertIn("workflow_call:", text)
                 self.assertIn("permissions:", text)
                 self.assertNotIn("\t", text)
+
+        lean_wf = (wf_dir / "lean.yml").read_text(encoding="utf-8")
+        self.assertIn("strict_pure_kernel:", lean_wf)
+        self.assertIn("skipKernelTC", lean_wf)
+        self.assertIn("import\\s+Mathlib", lean_wf)
+        self.assertIn("#print axioms", lean_wf)
+        self.assertIn("Classical.choice", lean_wf)
 
 
 if __name__ == "__main__":
