@@ -7,7 +7,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "goose-dev"
-version = "0.0.0"
+version = "0.1.0"
 description = "Shared governance, licensing, logbook, invariant linting, Lean verification, evolution, zero-BCE, and ratchet CLI for Goose repositories"
 readme = "README.md"
 license = { text = "Apache-2.0" }
