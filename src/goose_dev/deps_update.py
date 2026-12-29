@@ -42,6 +42,16 @@ _GIT_SPEC_RE = re.compile(
 _GOOSE_ASSET_URL_RE = re.compile(
     r"https://github\.com/aardappel/goose/releases/download/(?P<ver>v?\d[^/\s\"']+)/goose-(?P=ver)-(?P<suffix>[^\s\"'/]+)"
 )
+_GOOSE_PKG_VAR_RE = re.compile(
+    r'PKG="goose-(?P<ver>v?\d[^"\s]+?)-(?P<suffix>macos-[A-Za-z0-9_.-]+)"'
+)
+_GOOSE_VAR_URL_RE = re.compile(
+    r"https://github\.com/aardappel/goose/releases/download/(?P<ver>v?\d[^/\s\"']+)/\$\{PKG\}\.tar\.gz"
+)
+_DOCKER_SHA256SUM_RE = re.compile(
+    r"(https://github\.com/aardappel/goose/releases/download/(?P<ver>v?\d[^/\s\"']+)/goose-(?P=ver)-(?P<suffix>[^\s\"'/]+)[\s\S]{0,240}?echo\s+\")(?P<sha>[0-9a-fA-F]{64})([ \t]+[^\s\"]+\"\s*\|\s*sha256sum\s+-c\s+-)"
+)
+_BARE_VERSION_RE = re.compile(r'(?<![A-Za-z0-9_])(?:VERSION="|\$version\s*=\s*")(v?\d[^"]+)"')
 _LIT_ASSET_URL_RE = re.compile(
     r"https://github\.com/Lemon4ksan/goose-lit/releases/download/(?P<ver>v?\d[^/\s\"']+)/goose-lit-(?P=ver)-(?P<suffix>[^\s\"'/]+)"
 )
@@ -153,6 +163,8 @@ def _github_headers(token: str | None) -> dict[str, str]:
 
 
 def _fetch_json(url: str, token: str | None = None) -> tuple[Any, dict[str, str]]:
+    if not url.startswith(f"{GITHUB_API}/"):
+        raise ValueError(f"Refusing non-GitHub-API URL in API client: {url}")
     req = urllib.request.Request(url, headers=_github_headers(token))
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
@@ -396,6 +408,18 @@ def scan_goose_imports(
                     prefix=m.group("prefix") or "",
                 )
                 refs.setdefault(repo, []).append(ref)
+            for m in _PKG_DIR_RE.finditer(line):
+                repo = m.group("repo")
+                if self_key and _norm_repo(repo) == self_key:
+                    continue
+                prefix = "github.com/" if "/pkg/github.com/" in m.group("head") else ""
+                ref = ImportRef(
+                    rel_path=rel,
+                    repo=repo,
+                    version=m.group("ver"),
+                    prefix=prefix,
+                )
+                refs.setdefault(repo, []).append(ref)
     return refs
 
 
@@ -517,9 +541,8 @@ def _plan_package_updates(
     cfg: DepsConfig,
     token: str | None,
     only_key: str,
-    skip_workflows: bool,
     tag_cache: dict[str, list[str]],
-    warnings: list[str],
+    release_targets: dict[str, str | None],
 ) -> list[DepUpdate]:
     updates: list[DepUpdate] = []
     ignored = {_norm_repo(r) for r in cfg.ignore}
@@ -531,9 +554,10 @@ def _plan_package_updates(
     all_pkg_repos = sorted(set(imports_by_repo.keys()) | set(docker_pkgs.keys()))
 
     for repo in all_pkg_repos:
-        if _norm_repo(repo) in ignored:
+        repo_key = _norm_repo(repo)
+        if repo_key in ignored:
             continue
-        if only_key and _norm_repo(repo) != only_key:
+        if only_key and repo_key != only_key:
             continue
 
         refs = imports_by_repo.get(repo, [])
@@ -551,9 +575,15 @@ def _plan_package_updates(
         if not versions:
             continue
         min_ver = _min_version_tag(sorted(versions))
-        tags = _cached_tags(tag_cache, repo, token)
-        latest = pick_latest_version(min_ver, tags)
-        if latest is None:
+        if repo_key in release_targets:
+            forced = release_targets[repo_key]
+            if forced is None:
+                continue
+            latest = forced
+        else:
+            tags = _cached_tags(tag_cache, repo, token)
+            latest = pick_latest_version(min_ver, tags)
+        if latest is None or (len(versions) == 1 and next(iter(versions)) == latest):
             continue
 
         edits: dict[str, tuple[str, str]] = {}
@@ -588,8 +618,6 @@ def _plan_package_updates(
                 _merge_edit(edits, docker_file, orig, updated_df)
                 summary.append(f"updated {docker_file} ({ver_arg}/{sha_arg})")
 
-        if skip_workflows:
-            edits = _filter_skip_workflows(repo, edits, warnings)
         if not edits:
             continue
         updates.append(
@@ -611,9 +639,7 @@ def _plan_git_spec_updates(
     cfg: DepsConfig,
     token: str | None,
     only_key: str,
-    skip_workflows: bool,
     tag_cache: dict[str, list[str]],
-    warnings: list[str],
 ) -> list[DepUpdate]:
     if not cfg.goose_dev_files:
         return []
@@ -653,8 +679,6 @@ def _plan_git_spec_updates(
 
             updated = _GIT_SPEC_RE.sub(_rep, cur)
             _merge_edit(edits, rel, orig, updated)
-        if skip_workflows:
-            edits = _filter_skip_workflows(repo, edits, warnings)
         if not edits:
             continue
         updates.append(
@@ -679,16 +703,34 @@ def _rewrite_goose_compiler_file(
 ) -> str:
     old_e = re.escape(old_ver)
     out = text
+
+    def _rep_docker_sha(m: re.Match[str]) -> str:
+        suffix = m.group("suffix")
+        new_sha = sha_map.get(suffix)
+        if not new_sha or m.group("ver") != old_ver:
+            return m.group(0)
+        return f"{m.group(1)}{new_sha}{m.group(5)}"
+
+    out = _DOCKER_SHA256SUM_RE.sub(_rep_docker_sha, out)
     out = re.sub(
         rf"(https://github\.com/aardappel/goose/releases/download/){old_e}(/goose-){old_e}(-)",
         rf"\g<1>{new_ver}\g<2>{new_ver}\g<3>",
         out,
     )
+    out = re.sub(
+        rf"(https://github\.com/aardappel/goose/releases/download/){old_e}(/\$\{{PKG\}}\.tar\.gz)",
+        rf"\g<1>{new_ver}\g<2>",
+        out,
+    )
+    out = re.sub(rf'(PKG="goose-){old_e}(-macos-)', rf"\g<1>{new_ver}\g<2>", out)
+    out = re.sub(rf'("goose-){old_e}(-windows-x64\.zip")', rf"\g<1>{new_ver}\g<2>", out)
+    out = re.sub(rf'("goose-){old_e}(")', rf"\g<1>{new_ver}\g<2>", out)
     out = re.sub(rf"(/opt/goose-){old_e}(-)", rf"\g<1>{new_ver}\g<2>", out)
-    out = re.sub(rf'(VERSION="){old_e}(")', rf"\g<1>{new_ver}\g<2>", out)
-    out = re.sub(rf'(\$version\s*=\s*"){old_e}(")', rf"\g<1>{new_ver}\g<2>", out)
+    out = re.sub(rf'((?<![A-Za-z0-9_])VERSION="){old_e}(")', rf"\g<1>{new_ver}\g<2>", out)
+    out = re.sub(rf'((?<![A-Za-z0-9_])\$version\s*=\s*"){old_e}(")', rf"\g<1>{new_ver}\g<2>", out)
     out = re.sub(rf"(key:\s*goose-){old_e}(-)", rf"\g<1>{new_ver}\g<2>", out)
     out = re.sub(rf"(Setup Goose compiler \(){old_e}(\))", rf"\g<1>{new_ver}\g<2>", out)
+    out = re.sub(rf"(Install official Goose compiler \(){old_e}(\))", rf"\g<1>{new_ver}\g<2>", out)
     out = re.sub(rf"(Cache Goose ){old_e}( binary)", rf"\g<1>{new_ver}\g<2>", out)
     out = re.sub(rf"(Download and verify Goose ){old_e}(\b)", rf"\g<1>{new_ver}\g<2>", out)
     out = re.sub(rf"(aardappel/goose ){old_e}(\b)", rf"\g<1>{new_ver}\g<2>", out)
@@ -730,10 +772,8 @@ def _plan_release_updates(
     cfg: DepsConfig,
     token: str | None,
     only_key: str,
-    skip_workflows: bool,
-    tag_cache: dict[str, list[str]],
     warnings: list[str],
-) -> list[DepUpdate]:
+) -> tuple[list[DepUpdate], dict[str, str | None]]:
     docker_cfg = cfg.docker_config or {}
     docker_file = docker_cfg.get("file") if isinstance(docker_cfg.get("file"), str) else None
     docker_rels = docker_cfg.get("releases") if isinstance(docker_cfg.get("releases"), dict) else {}
@@ -743,10 +783,12 @@ def _plan_release_updates(
         ("Lemon4ksan/goose-lit", cfg.lit_release_files, _LIT_ASSET_URL_RE),
     ]
     updates: list[DepUpdate] = []
+    release_targets: dict[str, str | None] = {}
     for repo, patterns, url_re in specs:
-        if _norm_repo(repo) in ignored:
+        repo_key = _norm_repo(repo)
+        if repo_key in ignored:
             continue
-        if only_key and _norm_repo(repo) != only_key:
+        if only_key and repo_key != only_key:
             continue
 
         versions: set[str] = set()
@@ -762,17 +804,23 @@ def _plan_release_updates(
                 versions.add(m.group("ver"))
                 if "$" not in m.group("suffix"):
                     url_suffixes.add(m.group("suffix"))
-            for m in re.finditer(r'(?:VERSION="|\$version\s*=\s*")(v?\d[^"]+)"', txt):
-                if repo == "aardappel/goose":
-                    versions.add(m.group(1))
-            if repo == "Lemon4ksan/goose-lit":
-                for m in _LIT_CLONE_RE.finditer(txt):
-                    versions.add(m.group("ver"))
             if repo == "aardappel/goose":
+                for m in _BARE_VERSION_RE.finditer(txt):
+                    versions.add(m.group(1))
+                for m in _GOOSE_PKG_VAR_RE.finditer(txt):
+                    versions.add(m.group("ver"))
+                    url_suffixes.add(f"{m.group('suffix')}.tar.gz")
+                for m in _GOOSE_VAR_URL_RE.finditer(txt):
+                    versions.add(m.group("ver"))
+                for m in _DOCKER_SHA256SUM_RE.finditer(txt):
+                    suffixes_needed.add(m.group("suffix"))
                 for m in _SETUP_UNIX_ASSET_RE.finditer(txt):
                     suffixes_needed.add(m.group("suffix"))
                 for m in _SETUP_WIN_ASSET_RE.finditer(txt):
                     suffixes_needed.add(m.group("suffix"))
+            if repo == "Lemon4ksan/goose-lit":
+                for m in _LIT_CLONE_RE.finditer(txt):
+                    versions.add(m.group("ver"))
 
         rel_meta = docker_rels.get(repo) if isinstance(docker_rels.get(repo), dict) else None
         if docker_file and rel_meta and (root / docker_file).is_file():
@@ -789,6 +837,7 @@ def _plan_release_updates(
         releases = list_releases(repo, token=token)
         latest = pick_latest_version(min_ver, list(releases.keys()))
         if latest is None:
+            release_targets[repo_key] = None
             continue
 
         published_assets = releases.get(latest, set())
@@ -801,6 +850,7 @@ def _plan_release_updates(
             warnings.append(
                 f"Skipping {repo} {latest}: missing release asset(s) " + ", ".join(missing)
             )
+            release_targets[repo_key] = None
             continue
 
         sha_map: dict[str, str] = {}
@@ -819,6 +869,7 @@ def _plan_release_updates(
                         break
                     raise
         if missing_asset:
+            release_targets[repo_key] = None
             continue
 
         docker_sha256: str | None = None
@@ -835,9 +886,11 @@ def _plan_release_updates(
                         warnings.append(
                             f"Skipping {repo} {latest}: missing release asset {asset_url} (HTTP 404)"
                         )
+                        release_targets[repo_key] = None
                         continue
                     raise
 
+        release_targets[repo_key] = latest
         edits: dict[str, tuple[str, str]] = {}
         summary: list[str] = []
         for rel, orig in file_texts.items():
@@ -871,8 +924,6 @@ def _plan_release_updates(
                 _merge_edit(edits, docker_file, orig, updated_df)
                 summary.append(f"updated {docker_file} ({ver_arg}/{sha_arg})")
 
-        if skip_workflows:
-            edits = _filter_skip_workflows(repo, edits, warnings)
         if not edits:
             continue
         updates.append(
@@ -886,7 +937,31 @@ def _plan_release_updates(
                 versions_found=sorted(versions),
             )
         )
-    return updates
+    return updates, release_targets
+
+
+def _merge_dep_updates(items: list[DepUpdate]) -> list[DepUpdate]:
+    merged: dict[str, DepUpdate] = {}
+    for upd in items:
+        key = _norm_repo(upd.repo)
+        if key not in merged:
+            merged[key] = upd
+            continue
+        existing = merged[key]
+        for rel, (orig, updated) in upd.edits.items():
+            if rel in existing.edits:
+                first_orig, _ = existing.edits[rel]
+                existing.edits[rel] = (first_orig, updated)
+            else:
+                existing.edits[rel] = (orig, updated)
+        for line in upd.summary:
+            if line not in existing.summary:
+                existing.summary.append(line)
+        all_vers = sorted(set(existing.versions_found) | set(upd.versions_found))
+        existing.versions_found = all_vers
+        existing.drift = len(all_vers) > 1
+        existing.current_version = _min_version_tag(all_vers)
+    return list(merged.values())
 
 
 def plan_updates(
@@ -900,18 +975,30 @@ def plan_updates(
     only_key = _norm_repo(only)
     tag_cache: dict[str, list[str]] = {}
     warnings: list[str] = []
-    updates: list[DepUpdate] = []
 
-    updates.extend(
-        _plan_package_updates(root, config, token, only_key, skip_workflows, tag_cache, warnings)
-    )
-    updates.extend(
-        _plan_git_spec_updates(root, config, token, only_key, skip_workflows, tag_cache, warnings)
-    )
-    updates.extend(
-        _plan_release_updates(root, config, token, only_key, skip_workflows, tag_cache, warnings)
-    )
-    return UpdatePlan(updates=updates, warnings=warnings)
+    rel_updates, release_targets = _plan_release_updates(root, config, token, only_key, warnings)
+    pkg_updates = _plan_package_updates(root, config, token, only_key, tag_cache, release_targets)
+    spec_updates = _plan_git_spec_updates(root, config, token, only_key, tag_cache)
+    merged = _merge_dep_updates(pkg_updates + spec_updates + rel_updates)
+
+    final_updates: list[DepUpdate] = []
+    for upd in merged:
+        if skip_workflows:
+            before = len(upd.edits)
+            upd.edits = _filter_skip_workflows(upd.repo, upd.edits, warnings)
+            if not upd.edits:
+                continue
+            if len(upd.edits) != before:
+                upd.summary = [
+                    re.sub(
+                        r"updated \d+ release file\(s\)",
+                        f"updated {len(upd.edits)} release file(s)",
+                        line,
+                    )
+                    for line in upd.summary
+                ]
+        final_updates.append(upd)
+    return UpdatePlan(updates=final_updates, warnings=warnings)
 
 
 def _patch_against_current(existing: str, orig: str, updated: str) -> str:

@@ -88,13 +88,13 @@ jobs:
       INPUT_DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           token: ${{ secrets.token || github.token }}
           fetch-depth: 0
 
       - name: Set up Python and uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
 
@@ -142,10 +142,13 @@ jobs:
                   args.append("--skip-workflows")
               return args
 
+          def escape_cmd(value: str) -> str:
+              return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
           plan_proc = run(build_common_args() + ["--dry-run", "--format", "json"], capture=True)
           plan = json.loads(plan_proc.stdout)
           for warn in plan.get("warnings", []):
-              print(f"::warning::{warn}")
+              print(f"::warning::{escape_cmd(str(warn))}")
 
           updates = plan.get("updates", [])
           if not updates:
@@ -242,8 +245,9 @@ jobs:
               opened += 1
 
               # Close superseded open PRs for the same dependency only after the new PR exists.
+              superseded_re = re.compile(rf"^{re.escape(pkg_prefix)}v?\d+(?:\.\d+){{1,2}}$")
               for pr in existing_prs:
-                  if pr["headRefName"].startswith(pkg_prefix) and pr["headRefName"] != branch:
+                  if superseded_re.fullmatch(pr["headRefName"]) and pr["headRefName"] != branch:
                       num = str(pr["number"])
                       run(
                           [

@@ -498,6 +498,253 @@ class TestTagPeelingAndRewrites(unittest.TestCase):
             self.assertEqual(len(plan.updates), 1)
             self.assertEqual(plan.updates[0].new_version, "v2026.6")
 
+    def test_goose_lit_merges_imports_and_release_into_single_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a.goose").write_text(
+                'import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";\n', encoding="utf-8"
+            )
+            ci = root / ".github" / "workflows" / "ci.yml"
+            ci.parent.mkdir(parents=True)
+            ci.write_text(
+                "curl -sSL https://github.com/Lemon4ksan/goose-lit/releases/download/v0.1.0/goose-lit-v0.1.0-linux-x64.tar.gz\n",
+                encoding="utf-8",
+            )
+            df = root / "scripts" / "ci" / "Dockerfile.linux"
+            df.parent.mkdir(parents=True)
+            df.write_text(
+                "ARG GOOSE_LIT_VERSION=v0.1.0\n"
+                "ARG GOOSE_LIT_SHA256=0000000000000000000000000000000000000000000000000000000000000000\n",
+                encoding="utf-8",
+            )
+            cfg = deps_update.DepsConfig(
+                root=root,
+                repo="Example/app",
+                lit_release_files=[".github/workflows/ci.yml"],
+                docker_config={
+                    "file": "scripts/ci/Dockerfile.linux",
+                    "releases": {
+                        "Lemon4ksan/goose-lit": {
+                            "version_arg": "GOOSE_LIT_VERSION",
+                            "sha256_arg": "GOOSE_LIT_SHA256",
+                            "asset": "goose-lit-{ver}-linux-x64.tar.gz",
+                        }
+                    },
+                },
+            )
+            lit_bytes = b"lit-v020"
+            fake_json, fake_sha = _make_fake_fetch(
+                # Bare tag v0.3.0 has no published release; v0.2.0 is the newest release.
+                tags={"Lemon4ksan/goose-lit": ["v0.1.0", "v0.2.0", "v0.3.0"]},
+                releases={
+                    "Lemon4ksan/goose-lit": [
+                        {
+                            "tag_name": "v0.2.0",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [{"name": "goose-lit-v0.2.0-linux-x64.tar.gz"}],
+                        }
+                    ]
+                },
+                assets={
+                    "https://github.com/Lemon4ksan/goose-lit/releases/download/v0.2.0/goose-lit-v0.2.0-linux-x64.tar.gz": lit_bytes
+                },
+            )
+            with (
+                mock.patch.object(deps_update, "_fetch_json", side_effect=fake_json),
+                mock.patch.object(deps_update, "compute_asset_sha256", side_effect=fake_sha),
+            ):
+                plan = deps_update.plan_updates(root, cfg)
+
+            self.assertEqual([u.repo for u in plan.updates], ["Lemon4ksan/goose-lit"])
+            upd = plan.updates[0]
+            self.assertEqual(upd.new_version, "v0.2.0")
+            self.assertEqual(
+                sorted(upd.edits.keys()),
+                [".github/workflows/ci.yml", "a.goose", "scripts/ci/Dockerfile.linux"],
+            )
+            body = deps_update.render_pr_body(upd)
+            self.assertIn("scripts/ci/Dockerfile.linux", body)
+            self.assertIn("a.goose", body)
+
+    def test_update_dockerfile_sha256sum_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            df = root / "tools" / "autobahn" / "Dockerfile"
+            df.parent.mkdir(parents=True)
+            df.write_text(
+                "# 2. Install official Goose compiler (v2026.5)\n"
+                "RUN curl -fsSL -o /tmp/goose.tar.gz \\\n"
+                "        https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz && \\\n"
+                '    echo "2a35f7bc94b9c1d43c3afd1c411b72dfa40449a9ae5e1d24d9c89eb21a99f9f6  /tmp/goose.tar.gz" | sha256sum -c - && \\\n'
+                "    ln -sf /opt/goose-v2026.5-linux-x64/goose /usr/local/bin/goose\n",
+                encoding="utf-8",
+            )
+            new_bytes = b"goose-2026-6-linux"
+            cfg = deps_update.DepsConfig(
+                root=root,
+                repo="Lemon4ksan/goose-wing",
+                goose_release_files=["tools/**/Dockerfile*"],
+            )
+            fake_json, fake_sha = _make_fake_fetch(
+                assets={
+                    "https://github.com/aardappel/goose/releases/download/v2026.6/goose-v2026.6-linux-x64.tar.gz": new_bytes
+                },
+                tags={"aardappel/goose": ["v2026.5", "v2026.6"]},
+            )
+            with (
+                mock.patch.object(deps_update, "_fetch_json", side_effect=fake_json),
+                mock.patch.object(deps_update, "compute_asset_sha256", side_effect=fake_sha),
+            ):
+                plan = deps_update.plan_updates(root, cfg)
+
+            self.assertEqual(len(plan.updates), 1)
+            deps_update.apply_update(root, plan.updates[0])
+            out = df.read_text(encoding="utf-8")
+            self.assertIn("Install official Goose compiler (v2026.6)", out)
+            self.assertIn("goose-v2026.6-linux-x64.tar.gz", out)
+            self.assertIn(hashlib.sha256(new_bytes).hexdigest(), out)
+            self.assertNotIn(
+                "2a35f7bc94b9c1d43c3afd1c411b72dfa40449a9ae5e1d24d9c89eb21a99f9f6", out
+            )
+
+    def test_update_edge_macos_pkg_and_windows_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ci = root / ".github" / "workflows" / "ci.yml"
+            ci.parent.mkdir(parents=True)
+            ci.write_text(
+                '  PKG="goose-v2026.5-macos-arm64"\n'
+                '  PKG="goose-v2026.5-macos-x64"\n'
+                '  curl -sSL "https://github.com/aardappel/goose/releases/download/v2026.5/${PKG}.tar.gz"\n'
+                '  $zip = Join-Path $env:RUNNER_TEMP "goose-v2026.5-windows-x64.zip"\n'
+                '  $dst = Join-Path $env:RUNNER_TEMP "goose-v2026.5"\n'
+                "  curl.exe -sSL -o $zip https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-windows-x64.zip\n",
+                encoding="utf-8",
+            )
+            cfg = deps_update.DepsConfig(
+                root=root,
+                repo="Lemon4ksan/goose-edge",
+                goose_release_files=[".github/workflows/ci.yml"],
+            )
+            fake_json, fake_sha = _make_fake_fetch(
+                tags={"aardappel/goose": ["v2026.5", "v2026.6"]},
+                releases={
+                    "aardappel/goose": [
+                        {
+                            "tag_name": "v2026.6",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [
+                                {"name": "goose-v2026.6-macos-arm64.tar.gz"},
+                                {"name": "goose-v2026.6-macos-x64.tar.gz"},
+                                {"name": "goose-v2026.6-windows-x64.zip"},
+                            ],
+                        }
+                    ]
+                },
+            )
+            with (
+                mock.patch.object(deps_update, "_fetch_json", side_effect=fake_json),
+                mock.patch.object(deps_update, "compute_asset_sha256", side_effect=fake_sha),
+            ):
+                plan = deps_update.plan_updates(root, cfg)
+
+            self.assertEqual(len(plan.updates), 1)
+            deps_update.apply_update(root, plan.updates[0])
+            out = ci.read_text(encoding="utf-8")
+            self.assertNotIn("v2026.5", out)
+            self.assertIn('PKG="goose-v2026.6-macos-arm64"', out)
+            self.assertIn('PKG="goose-v2026.6-macos-x64"', out)
+            self.assertIn("releases/download/v2026.6/${PKG}.tar.gz", out)
+            self.assertIn('"goose-v2026.6-windows-x64.zip"', out)
+            self.assertIn('"goose-v2026.6"', out)
+
+            # Missing macOS asset must skip the bump cleanly.
+            ci.write_text(out.replace("v2026.6", "v2026.5"), encoding="utf-8")
+            fake_json_miss, fake_sha_miss = _make_fake_fetch(
+                tags={"aardappel/goose": ["v2026.5", "v2026.6"]},
+                releases={
+                    "aardappel/goose": [
+                        {
+                            "tag_name": "v2026.6",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [{"name": "goose-v2026.6-windows-x64.zip"}],
+                        }
+                    ]
+                },
+            )
+            with (
+                mock.patch.object(deps_update, "_fetch_json", side_effect=fake_json_miss),
+                mock.patch.object(deps_update, "compute_asset_sha256", side_effect=fake_sha_miss),
+            ):
+                plan_miss = deps_update.plan_updates(root, cfg)
+            self.assertEqual(plan_miss.updates, [])
+            self.assertTrue(any("macos-arm64" in w for w in plan_miss.warnings))
+
+    def test_unrelated_version_vars_ignored_and_do_not_poison_min_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ci = root / ".github" / "workflows" / "ci.yml"
+            ci.parent.mkdir(parents=True)
+            ci.write_text(
+                '  OPENSSL_VERSION="3.5.9"\n'
+                '  CURL_VERSION="8.0.0"\n'
+                '  VERSION="v2026.5"\n'
+                "  curl https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz\n",
+                encoding="utf-8",
+            )
+            cfg = deps_update.DepsConfig(
+                root=root,
+                repo="Example/app",
+                goose_release_files=[".github/workflows/ci.yml"],
+            )
+            fake_json, fake_sha = _make_fake_fetch(
+                tags={"aardappel/goose": ["v2026.5", "v2026.6"]},
+                releases={
+                    "aardappel/goose": [
+                        {
+                            "tag_name": "v2026.6",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [{"name": "goose-v2026.6-linux-x64.tar.gz"}],
+                        }
+                    ]
+                },
+            )
+            with (
+                mock.patch.object(deps_update, "_fetch_json", side_effect=fake_json),
+                mock.patch.object(deps_update, "compute_asset_sha256", side_effect=fake_sha),
+            ):
+                plan = deps_update.plan_updates(root, cfg)
+
+            self.assertEqual(len(plan.updates), 1)
+            self.assertFalse(plan.updates[0].drift)
+            deps_update.apply_update(root, plan.updates[0])
+            out = ci.read_text(encoding="utf-8")
+            self.assertIn('OPENSSL_VERSION="3.5.9"', out)
+            self.assertIn('CURL_VERSION="8.0.0"', out)
+            self.assertIn('VERSION="v2026.6"', out)
+
+    def test_scan_import_files_discovers_pkg_dir_pins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            df = root / "bench" / "speedup" / "Dockerfile"
+            df.parent.mkdir(parents=True)
+            df.write_text(
+                'RUN mkdir -p "$GOOSE_HOME/pkg/github.com/Lemon4ksan/goose-wing/v0.5.0"\n'
+                "# /pkg/github.com/Lemon4ksan/goose-core/v0.0.1\n",
+                encoding="utf-8",
+            )
+            found = deps_update.scan_goose_imports(root, extra_files=["bench/*/Dockerfile"])
+            self.assertEqual(set(found.keys()), {"Lemon4ksan/goose-wing"})
+            self.assertEqual(found["Lemon4ksan/goose-wing"][0].version, "v0.5.0")
+
+    def test_fetch_json_rejects_non_github_api_host_with_token(self) -> None:
+        with self.assertRaises(ValueError):
+            deps_update._fetch_json("https://evil.example/repos/a/b/tags", token="secret-tok")
+
     def test_render_pr_body_satisfies_pr_template(self) -> None:
         upd = deps_update.DepUpdate(
             repo="Lemon4ksan/goose-wing",
