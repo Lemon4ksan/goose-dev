@@ -11,6 +11,7 @@ from collections.abc import Callable, Sequence
 from goose_dev import (
     __version__,
     check_zero_bce,
+    deps_update,
     evolve,
     licensing,
     lint_invariants,
@@ -47,6 +48,10 @@ COMMANDS: dict[str, tuple[str, Callable[[Sequence[str] | None], int]]] = {
     "ratchet": (
         "Evaluate or save goose-lit G-CRAP ratchet baselines",
         ratchet.main,
+    ),
+    "deps-update": (
+        "Check and update pinned Goose imports, specs, release URLs, and Dockerfile ARGs",
+        deps_update.main,
     ),
 }
 
