@@ -1,0 +1,265 @@
+name: Reusable Goose dependency updater
+
+on:
+  workflow_call:
+    inputs:
+      goose_dev_spec:
+        description: "uvx --from package spec for goose-dev"
+        required: false
+        type: string
+        default: "git+https://github.com/Lemon4ksan/goose-dev.git@main"
+      ignore:
+        description: "Comma-separated owner/repo list to ignore"
+        required: false
+        type: string
+        default: ""
+      import_files:
+        description: "Comma-separated extra files/globs to scan for pinned Goose imports"
+        required: false
+        type: string
+        default: ""
+      goose_release_files:
+        description: "Comma-separated files/globs containing aardappel/goose release URLs or checksums"
+        required: false
+        type: string
+        default: ""
+      lit_release_files:
+        description: "Comma-separated files/globs containing Lemon4ksan/goose-lit release URLs or clone pins"
+        required: false
+        type: string
+        default: ""
+      goose_dev_files:
+        description: "Comma-separated files/globs containing git+https://github.com/<owner>/<repo>.git@<tag> specs"
+        required: false
+        type: string
+        default: ""
+      docker_config_json:
+        description: "Optional JSON string mapping Dockerfile ARG version/SHA pins"
+        required: false
+        type: string
+        default: ""
+      labels:
+        description: "Comma-separated labels to apply to opened PRs"
+        required: false
+        type: string
+        default: "dependencies"
+      branch_prefix:
+        description: "Branch prefix for generated dependency update PRs"
+        required: false
+        type: string
+        default: "deps/goose"
+      max_prs:
+        description: "Maximum number of PRs opened per run"
+        required: false
+        type: number
+        default: 5
+      dry_run:
+        description: "Print planned updates without opening PRs"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      token:
+        description: "Optional PAT with contents:write, pull-requests:write, workflows:write"
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  update:
+    name: Check and open Goose dependency PRs
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GOOSE_DEV_SPEC: ${{ inputs.goose_dev_spec }}
+      HAS_PAT: ${{ secrets.token != '' }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      INPUT_IGNORE: ${{ inputs.ignore }}
+      INPUT_IMPORT_FILES: ${{ inputs.import_files }}
+      INPUT_GOOSE_RELEASE_FILES: ${{ inputs.goose_release_files }}
+      INPUT_LIT_RELEASE_FILES: ${{ inputs.lit_release_files }}
+      INPUT_GOOSE_DEV_FILES: ${{ inputs.goose_dev_files }}
+      INPUT_DOCKER_CONFIG_JSON: ${{ inputs.docker_config_json }}
+      INPUT_LABELS: ${{ inputs.labels }}
+      INPUT_BRANCH_PREFIX: ${{ inputs.branch_prefix }}
+      INPUT_MAX_PRS: ${{ inputs.max_prs }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          token: ${{ secrets.token || github.token }}
+          fetch-depth: 0
+
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Plan and open dependency update PRs
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          DEPS_UPDATE_TOKEN: ${{ secrets.token || github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          def run(cmd: list[str], *, check: bool = True, capture: bool = False) -> subprocess.CompletedProcess:
+              return subprocess.run(cmd, check=check, text=True, capture_output=capture)
+
+          def build_common_args() -> list[str]:
+              args = [
+                  "uvx",
+                  "--from",
+                  os.environ["GOOSE_DEV_SPEC"],
+                  "goose-dev",
+                  "deps-update",
+                  "--root",
+                  ".",
+                  "--repo",
+                  os.environ.get("GITHUB_REPOSITORY", ""),
+              ]
+              if os.environ.get("INPUT_IGNORE", "").strip():
+                  args.extend(["--ignore", os.environ["INPUT_IGNORE"]])
+              if os.environ.get("INPUT_IMPORT_FILES", "").strip():
+                  args.extend(["--import-file", os.environ["INPUT_IMPORT_FILES"]])
+              if os.environ.get("INPUT_GOOSE_RELEASE_FILES", "").strip():
+                  args.extend(["--goose-release-file", os.environ["INPUT_GOOSE_RELEASE_FILES"]])
+              if os.environ.get("INPUT_LIT_RELEASE_FILES", "").strip():
+                  args.extend(["--lit-release-file", os.environ["INPUT_LIT_RELEASE_FILES"]])
+              if os.environ.get("INPUT_GOOSE_DEV_FILES", "").strip():
+                  args.extend(["--goose-dev-file", os.environ["INPUT_GOOSE_DEV_FILES"]])
+              if os.environ.get("INPUT_DOCKER_CONFIG_JSON", "").strip():
+                  args.extend(["--docker-config", os.environ["INPUT_DOCKER_CONFIG_JSON"]])
+              if os.environ.get("HAS_PAT", "false").lower() != "true":
+                  args.append("--skip-workflows")
+              return args
+
+          def escape_cmd(value: str) -> str:
+              return value.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+          plan_proc = run(build_common_args() + ["--dry-run", "--format", "json"], capture=True)
+          plan = json.loads(plan_proc.stdout)
+          for warn in plan.get("warnings", []):
+              print(f"::warning::{escape_cmd(str(warn))}")
+
+          updates = plan.get("updates", [])
+          if not updates:
+              print("All tracked Goose dependencies are up to date.")
+              sys.exit(0)
+
+          for upd in updates:
+              print(
+                  f"Planned: {upd['repo']} {upd['current_version']} -> {upd['new_version']} "
+                  f"({upd['file_count']} file(s))"
+              )
+
+          if os.environ.get("INPUT_DRY_RUN", "false").lower() == "true":
+              print("Dry-run mode enabled; no branches or PRs created.")
+              sys.exit(0)
+
+          run(["git", "config", "user.name", "github-actions[bot]"])
+          run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+
+          base_branch = os.environ.get("DEFAULT_BRANCH", "main") or "main"
+          branch_prefix = os.environ.get("INPUT_BRANCH_PREFIX", "deps/goose").strip("/")
+          max_prs = int(os.environ.get("INPUT_MAX_PRS", "5") or "5")
+          labels = [lbl.strip() for lbl in os.environ.get("INPUT_LABELS", "").split(",") if lbl.strip()]
+
+          for lbl in labels:
+              run(["gh", "label", "create", lbl, "--color", "0366d6", "--force"], check=False)
+
+          existing_prs = json.loads(
+              run(
+                  ["gh", "pr", "list", "--state", "open", "--json", "number,headRefName,url"],
+                  capture=True,
+              ).stdout
+          )
+
+          opened = 0
+          for upd in updates:
+              if opened >= max_prs:
+                  print(f"Reached max_prs={max_prs}; stopping.")
+                  break
+
+              repo = upd["repo"]
+              old_ver = upd["current_version"]
+              new_ver = upd["new_version"]
+              slug = re.sub(r"[^A-Za-z0-9._-]+", "-", repo).strip("-").lower()
+              pkg_prefix = f"{branch_prefix}/{slug}-"
+              branch = f"{pkg_prefix}{new_ver}"
+
+              # Skip if branch or PR for this exact target version already exists.
+              remote_chk = run(["git", "ls-remote", "--heads", "origin", branch], capture=True)
+              if remote_chk.stdout.strip():
+                  print(f"Skipping {repo}@{new_ver}: remote branch {branch} already exists.")
+                  continue
+
+              if any(pr["headRefName"] == branch for pr in existing_prs):
+                  print(f"Skipping {repo}@{new_ver}: open PR already exists for {branch}.")
+                  continue
+
+              run(["git", "checkout", "-B", branch, f"origin/{base_branch}"])
+              pr_body_path = Path("/tmp/goose-deps-pr-body.md")
+              pr_body_path.unlink(missing_ok=True)
+              run(
+                  build_common_args()
+                  + ["--apply", "--only", repo, "--pr-body-out", str(pr_body_path)]
+              )
+
+              status = run(["git", "status", "--porcelain"], capture=True)
+              if not status.stdout.strip():
+                  print(f"No file changes produced for {repo}@{new_ver}; skipping.")
+                  run(["git", "checkout", base_branch])
+                  continue
+
+              run(["git", "add", "-A"])
+              title = f"chore(deps): bump {repo} from {old_ver} to {new_ver}"
+              run(["git", "commit", "-m", title])
+              run(["git", "push", "-u", "origin", branch])
+
+              create_cmd = [
+                  "gh",
+                  "pr",
+                  "create",
+                  "--base",
+                  base_branch,
+                  "--head",
+                  branch,
+                  "--title",
+                  title,
+                  "--body-file",
+                  str(pr_body_path),
+              ]
+              for lbl in labels:
+                  create_cmd.extend(["--label", lbl])
+              new_pr_url = run(create_cmd, capture=True).stdout.strip()
+              print(f"Opened PR for {repo} {old_ver} -> {new_ver}: {new_pr_url}")
+              opened += 1
+
+              # Close superseded open PRs for the same dependency only after the new PR exists.
+              superseded_re = re.compile(rf"^{re.escape(pkg_prefix)}v?\d+(?:\.\d+){{1,2}}$")
+              for pr in existing_prs:
+                  if superseded_re.fullmatch(pr["headRefName"]) and pr["headRefName"] != branch:
+                      num = str(pr["number"])
+                      run(
+                          [
+                              "gh",
+                              "pr",
+                              "close",
+                              num,
+                              "--comment",
+                              f"Superseded by {new_pr_url}.",
+                          ],
+                          check=False,
+                      )
+
+              run(["git", "checkout", base_branch])
+          PY
