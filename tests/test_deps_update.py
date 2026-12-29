@@ -27,16 +27,36 @@ from goose_dev import deps_update  # noqa: E402
 def _make_fake_fetch(
     *,
     tags: dict[str, list[str]] | None = None,
+    releases: dict[str, list[dict]] | None = None,
     refs: dict[tuple[str, str], dict] | None = None,
     objects: dict[str, dict] | None = None,
     assets: dict[str, bytes] | None = None,
 ):
     tags = tags or {}
+    releases = releases or {}
     refs = refs or {}
     objects = objects or {}
     assets = assets or {}
 
     def fake_json(url: str, token: str | None = None):
+        if "/releases?" in url:
+            repo = url.split("/repos/")[1].split("/releases?")[0]
+            if repo in releases:
+                return (releases[repo], {})
+            # Default: synthesize published releases from tags + matching assets.
+            rel_list = []
+            for t in tags.get(repo, []):
+                prefix = f"https://github.com/{repo}/releases/download/{t}/"
+                names = [u[len(prefix) :] for u in assets if u.startswith(prefix)]
+                rel_list.append(
+                    {
+                        "tag_name": t,
+                        "draft": False,
+                        "prerelease": False,
+                        "assets": [{"name": n} for n in names],
+                    }
+                )
+            return (rel_list, {})
         if "/tags?" in url:
             repo = url.split("/repos/")[1].split("/tags?")[0]
             return ([{"name": t} for t in tags.get(repo, [])], {})
@@ -401,7 +421,25 @@ class TestTagPeelingAndRewrites(unittest.TestCase):
                 tags={
                     "Lemon4ksan/goose-lit": ["v0.1.0", "v0.2.0"],
                     "aardappel/goose": ["v2026.5", "v2026.7"],
-                }
+                },
+                releases={
+                    "Lemon4ksan/goose-lit": [
+                        {
+                            "tag_name": "v0.2.0",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [{"name": "goose-lit-v0.2.0-linux-x64.tar.gz"}],
+                        }
+                    ],
+                    "aardappel/goose": [
+                        {
+                            "tag_name": "v2026.7",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [{"name": "goose-v2026.7-linux-x64.tar.gz"}],
+                        }
+                    ],
+                },
             )
             with (
                 mock.patch.object(deps_update, "_fetch_json", side_effect=fake_json),
@@ -417,6 +455,48 @@ class TestTagPeelingAndRewrites(unittest.TestCase):
             df_out = df.read_text(encoding="utf-8")
             self.assertIn("releases/download/v2026.7/goose-v2026.7-linux-x64.tar.gz", df_out)
             self.assertIn("/opt/goose-v2026.7-linux-x64/goose", df_out)
+
+    def test_release_updates_use_published_releases_not_bare_tags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ci = root / ".github" / "workflows" / "ci.yml"
+            ci.parent.mkdir(parents=True)
+            ci.write_text(
+                "curl -sSL https://github.com/aardappel/goose/releases/download/v2026.5/goose-v2026.5-linux-x64.tar.gz\n",
+                encoding="utf-8",
+            )
+            cfg = deps_update.DepsConfig(
+                root=root,
+                repo="Lemon4ksan/goose-edge",
+                goose_release_files=[".github/workflows/ci.yml"],
+            )
+            fake_json, fake_sha = _make_fake_fetch(
+                tags={"aardappel/goose": ["v2026.5", "v2026.6", "v2026.7"]},
+                releases={
+                    "aardappel/goose": [
+                        {
+                            "tag_name": "v2026.6",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [{"name": "goose-v2026.6-linux-x64.tar.gz"}],
+                        },
+                        {
+                            "tag_name": "v2026.5",
+                            "draft": False,
+                            "prerelease": False,
+                            "assets": [{"name": "goose-v2026.5-linux-x64.tar.gz"}],
+                        },
+                    ]
+                },
+            )
+            with (
+                mock.patch.object(deps_update, "_fetch_json", side_effect=fake_json),
+                mock.patch.object(deps_update, "compute_asset_sha256", side_effect=fake_sha),
+            ):
+                plan = deps_update.plan_updates(root, cfg)
+
+            self.assertEqual(len(plan.updates), 1)
+            self.assertEqual(plan.updates[0].new_version, "v2026.6")
 
     def test_render_pr_body_satisfies_pr_template(self) -> None:
         upd = deps_update.DepUpdate(

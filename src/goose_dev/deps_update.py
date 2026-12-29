@@ -190,6 +190,36 @@ def list_tags(repo: str, token: str | None = None) -> list[str]:
     return tags
 
 
+def list_releases(repo: str, token: str | None = None) -> dict[str, set[str]]:
+    """Fetch published (non-draft, non-prerelease) releases mapped to asset filenames."""
+    url: str | None = f"{GITHUB_API}/repos/{repo}/releases?per_page=100"
+    releases: dict[str, set[str]] = {}
+    while url:
+        data, headers = _fetch_json(url, token=token)
+        if not isinstance(data, list):
+            break
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            if item.get("draft") or item.get("prerelease"):
+                continue
+            tag = item.get("tag_name")
+            if not isinstance(tag, str) or not tag:
+                continue
+            asset_names: set[str] = set()
+            raw_assets = item.get("assets")
+            if isinstance(raw_assets, list):
+                for asset in raw_assets:
+                    name = asset.get("name") if isinstance(asset, dict) else None
+                    if isinstance(name, str) and name:
+                        asset_names.add(name)
+            releases[tag] = asset_names
+        link = headers.get("link", "")
+        m_next = _LINK_NEXT_RE.search(link)
+        url = m_next.group(1) if m_next else None
+    return releases
+
+
 def resolve_tag_commit_sha(repo: str, tag: str, token: str | None = None) -> str:
     """Resolve a GitHub tag (lightweight or annotated) to its peeled 40-hex commit SHA."""
     ref_url = f"{GITHUB_API}/repos/{repo}/git/ref/tags/{tag}"
@@ -723,12 +753,15 @@ def _plan_release_updates(
         files = _expand_file_patterns(root, patterns)
         file_texts: dict[str, str] = {}
         suffixes_needed: set[str] = set()
+        url_suffixes: set[str] = set()
         for path in files:
             rel = path.resolve().relative_to(root.resolve()).as_posix()
             txt = path.read_text(encoding="utf-8", errors="replace")
             file_texts[rel] = txt
             for m in url_re.finditer(txt):
                 versions.add(m.group("ver"))
+                if "$" not in m.group("suffix"):
+                    url_suffixes.add(m.group("suffix"))
             for m in re.finditer(r'(?:VERSION="|\$version\s*=\s*")(v?\d[^"]+)"', txt):
                 if repo == "aardappel/goose":
                     versions.add(m.group(1))
@@ -753,8 +786,21 @@ def _plan_release_updates(
         if not versions:
             continue
         min_ver = _min_version_tag(sorted(versions))
-        latest = pick_latest_version(min_ver, _cached_tags(tag_cache, repo, token))
+        releases = list_releases(repo, token=token)
+        latest = pick_latest_version(min_ver, list(releases.keys()))
         if latest is None:
+            continue
+
+        published_assets = releases.get(latest, set())
+        asset_prefix = "goose" if repo == "aardappel/goose" else "goose-lit"
+        required_assets = {f"{asset_prefix}-{latest}-{s}" for s in (suffixes_needed | url_suffixes)}
+        if docker_file and rel_meta and isinstance(rel_meta.get("asset"), str):
+            required_assets.add(rel_meta["asset"].format(ver=latest))
+        missing = sorted(name for name in required_assets if name not in published_assets)
+        if missing:
+            warnings.append(
+                f"Skipping {repo} {latest}: missing release asset(s) " + ", ".join(missing)
+            )
             continue
 
         sha_map: dict[str, str] = {}
