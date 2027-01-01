@@ -529,7 +529,7 @@ def check_line_common(
             )
 
     m_type = re.match(
-        r"^\s*type\s+([A-Za-z0-9_]+)\s*=\s*(?:const\s+)?(u8|u16|u32|u64|i8|i16|i32|i64|bool|f32|f64)(\[.*\])?",
+        r"^\s*type\s+([A-Za-z0-9_]+)\s*=\s*(?:const\s+)?(u8|u16|u32|u64|i8|i16|i32|i64|bool|f32|f64)(?!\s+in\b)(\[.*\])?",
         line,
     )
     if m_type:
